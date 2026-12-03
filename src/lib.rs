@@ -25,8 +25,9 @@ const CACHE_DURATION: Duration = Duration::from_secs(2);
 // Callback queue for async operations
 #[derive(Debug)]
 enum CallbackData {
-    Generate { response: String, model: String },
-    Chat { content: String, role: String, model: String },
+    Json(serde_json::Value),
+    Chunk(serde_json::Value),
+    Release,
     ListModels { models: Vec<ModelInfo> },
     GetModelInfo { license: String, modelfile: String, parameters: String, template: String },
     IsModelAvailable { is_available: bool },
@@ -40,60 +41,43 @@ struct CallbackResult {
     data: CallbackData,
 }
 
+impl CallbackResult {
+    fn releases_ref(&self) -> bool {
+        !matches!(self.data, CallbackData::Chunk(_))
+    }
+}
+
 static mut CALLBACK_QUEUE: Option<Arc<Mutex<Vec<CallbackResult>>>> = None;
 
-#[derive(Serialize, Deserialize, Debug)]
-struct GenerateRequest {
-    model: String,
-    prompt: String,
-    stream: Option<bool>,
-    system: Option<String>,
-    template: Option<String>,
-    context: Option<Vec<i32>>,
-    options: Option<HashMap<String, serde_json::Value>>,
+#[derive(Deserialize)]
+struct ErrorResponse {
+    error: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-struct GenerateResponse {
-    model: String,
-    created_at: String,
-    response: String,
-    done: bool,
-    context: Option<Vec<i32>>,
-    total_duration: Option<u64>,
-    load_duration: Option<u64>,
-    prompt_eval_count: Option<u32>,
-    prompt_eval_duration: Option<u64>,
-    eval_count: Option<u32>,
-    eval_duration: Option<u64>,
+const REQUEST_FIELDS: &[&str] = &["think", "format", "keep_alive", "images", "suffix", "raw", "template", "context", "tools"];
+const ARRAY_KEYS: &[&str] = &["images", "stop", "required", "enum", "tools", "tool_calls", "messages", "context"];
+
+struct RequestOptions {
+    fields: serde_json::Map<String, serde_json::Value>,
+    options: serde_json::Map<String, serde_json::Value>,
+    stream_ref: Option<i32>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-struct ChatMessage {
+#[derive(Clone, Copy)]
+enum Completion {
+    Generate,
+    Chat,
+}
+
+#[derive(Default)]
+struct CompletionState {
+    model: String,
     role: String,
-    content: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    stream: Option<bool>,
-    options: Option<HashMap<String, serde_json::Value>>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct ChatResponse {
-    model: String,
-    created_at: String,
-    message: ChatMessage,
-    done: bool,
-    total_duration: Option<u64>,
-    load_duration: Option<u64>,
-    prompt_eval_count: Option<u32>,
-    prompt_eval_duration: Option<u64>,
-    eval_count: Option<u32>,
-    eval_duration: Option<u64>,
+    text: String,
+    thinking: String,
+    tool_calls: Vec<serde_json::Value>,
+    context: Option<serde_json::Value>,
+    done_reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -232,6 +216,364 @@ fn get_running_cache() -> Arc<Mutex<RunningCache>> {
     }
 }
 
+const MAX_TABLE_DEPTH: u32 = 16;
+
+unsafe fn lua_to_json(lua: gmod::lua::State, index: i32, depth: u32, key: Option<&str>) -> Result<serde_json::Value, String> {
+    match lua.lua_type(index) {
+        gmod::lua::LUA_TBOOLEAN => Ok(serde_json::Value::Bool(lua.get_boolean(index))),
+        gmod::lua::LUA_TNUMBER => {
+            let number = lua.to_number(index);
+            if number.fract() == 0.0 && number.abs() < 9007199254740992.0 {
+                Ok(serde_json::Value::from(number as i64))
+            } else {
+                serde_json::Number::from_f64(number)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| format!("invalid number {}", number))
+            }
+        }
+        gmod::lua::LUA_TSTRING => Ok(serde_json::Value::String(lua.get_string(index).unwrap_or_default().into_owned())),
+        gmod::lua::LUA_TTABLE => lua_table_to_json(lua, index, depth, key),
+        other => Err(format!("unsupported value type {}", lua.lua_type_name(other))),
+    }
+}
+
+unsafe fn lua_table_to_json(lua: gmod::lua::State, index: i32, depth: u32, key: Option<&str>) -> Result<serde_json::Value, String> {
+    if depth >= MAX_TABLE_DEPTH {
+        return Err("table is nested too deeply".to_string());
+    }
+
+    let mut array: Vec<(i64, serde_json::Value)> = Vec::new();
+    let mut object = serde_json::Map::new();
+
+    lua.push_nil();
+    while lua.next(index) != 0 {
+        let result = match lua.lua_type(-2) {
+            gmod::lua::LUA_TNUMBER => {
+                let number = lua.to_number(-2);
+                lua_to_json(lua, lua.get_top(), depth + 1, None).map(|value| {
+                    if number.fract() == 0.0 && number >= 1.0 {
+                        array.push((number as i64, value));
+                    } else {
+                        object.insert(number.to_string(), value);
+                    }
+                })
+            }
+            gmod::lua::LUA_TSTRING => {
+                let name = lua.get_string(-2).unwrap_or_default().into_owned();
+                lua_to_json(lua, lua.get_top(), depth + 1, Some(&name)).map(|value| {
+                    object.insert(name, value);
+                })
+            }
+            _ => Err("table keys must be strings or numbers".to_string()),
+        };
+
+        if let Err(err) = result {
+            lua.pop_n(2);
+            return Err(err);
+        }
+
+        lua.pop();
+    }
+
+    if array.is_empty() && object.is_empty() {
+        return Ok(match key {
+            Some(key) if ARRAY_KEYS.contains(&key) => serde_json::Value::Array(Vec::new()),
+            _ => serde_json::Value::Object(object),
+        });
+    }
+
+    array.sort_by_key(|(key, _)| *key);
+    let is_sequence = array.iter().enumerate().all(|(i, (key, _))| *key == i as i64 + 1);
+
+    if object.is_empty() && is_sequence {
+        return Ok(serde_json::Value::Array(array.into_iter().map(|(_, value)| value).collect()));
+    }
+
+    for (key, value) in array {
+        object.insert(key.to_string(), value);
+    }
+
+    Ok(serde_json::Value::Object(object))
+}
+
+unsafe fn json_to_lua(lua: gmod::lua::State, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => lua.push_nil(),
+        serde_json::Value::Bool(boolean) => lua.push_boolean(*boolean),
+        serde_json::Value::Number(number) => lua.push_number(number.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(string) => lua.push_string(string),
+        serde_json::Value::Array(values) => {
+            lua.new_table();
+            for (i, value) in values.iter().enumerate() {
+                json_to_lua(lua, value);
+                lua.raw_seti(-2, (i + 1) as i32);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            lua.new_table();
+            for (key, value) in map {
+                if value.is_null() {
+                    continue;
+                }
+                lua.push_string(key);
+                json_to_lua(lua, value);
+                lua.set_table(-3);
+            }
+        }
+    }
+}
+
+unsafe fn read_request_options(lua: gmod::lua::State, index: i32) -> RequestOptions {
+    let mut request_options = RequestOptions {
+        fields: serde_json::Map::new(),
+        options: serde_json::Map::new(),
+        stream_ref: None,
+    };
+
+    if lua.get_top() < index || lua.is_nil(index) {
+        return request_options;
+    }
+
+    if !lua.is_table(index) {
+        lua.error("Options must be a table");
+    }
+
+    let mut has_stream = false;
+
+    lua.push_nil();
+    while lua.next(index) != 0 {
+        if lua.lua_type(-2) != gmod::lua::LUA_TSTRING {
+            lua.error("Option names must be strings");
+        }
+
+        let name = lua.get_string(-2).unwrap_or_default().into_owned();
+
+        if name == "stream" {
+            if lua.is_function(-1) {
+                has_stream = true;
+            } else if !lua.is_nil(-1) {
+                lua.error("Option 'stream' must be a function");
+            }
+        } else {
+            let value = match lua_to_json(lua, lua.get_top(), 0, Some(&name)) {
+                Ok(value) => value,
+                Err(err) => lua.error(format!("Invalid option '{}': {}", name, err)),
+            };
+
+            if name == "think" && !value.is_boolean() && !value.is_string() {
+                lua.error("Option 'think' must be a boolean or a string");
+            }
+
+            if REQUEST_FIELDS.contains(&name.as_str()) {
+                request_options.fields.insert(name, value);
+            } else {
+                request_options.options.insert(name, value);
+            }
+        }
+
+        lua.pop();
+    }
+
+    if has_stream {
+        lua.get_field(index, lua_string!("stream"));
+        request_options.stream_ref = Some(lua.reference());
+    }
+
+    request_options
+}
+
+async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(client: &Client, url: &str, body: &B) -> Result<T, String> {
+    let response = client.post(url).json(body).send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+
+    if !status.is_success() {
+        return Err(match serde_json::from_slice::<ErrorResponse>(&bytes) {
+            Ok(response) => response.error,
+            Err(_) => format!("HTTP {}", status),
+        });
+    }
+
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value.get(key).and_then(|value| value.as_str()).unwrap_or_default()
+}
+
+impl CompletionState {
+    fn absorb(&mut self, kind: Completion, chunk: &serde_json::Value) -> Option<serde_json::Value> {
+        if let Some(model) = chunk.get("model").and_then(|model| model.as_str()) {
+            self.model = model.to_string();
+        }
+        if let Some(reason) = chunk.get("done_reason").and_then(|reason| reason.as_str()) {
+            self.done_reason = Some(reason.to_string());
+        }
+
+        let mut delta = serde_json::Map::new();
+
+        let (source, text_key) = match kind {
+            Completion::Generate => {
+                if let Some(context) = chunk.get("context") {
+                    self.context = Some(context.clone());
+                }
+                (chunk, "response")
+            }
+            Completion::Chat => {
+                let message = chunk.get("message").unwrap_or(&serde_json::Value::Null);
+                if let Some(role) = message.get("role").and_then(|role| role.as_str()) {
+                    self.role = role.to_string();
+                }
+                if let Some(calls) = message.get("tool_calls").and_then(|calls| calls.as_array()) {
+                    if !calls.is_empty() {
+                        self.tool_calls.extend(calls.iter().cloned());
+                        delta.insert("tool_calls".to_string(), serde_json::Value::Array(calls.clone()));
+                    }
+                }
+                (message, "content")
+            }
+        };
+
+        let text = json_str(source, text_key);
+        if !text.is_empty() {
+            self.text.push_str(text);
+            delta.insert(text_key.to_string(), serde_json::Value::from(text));
+        }
+
+        let thinking = json_str(source, "thinking");
+        if !thinking.is_empty() {
+            self.thinking.push_str(thinking);
+            delta.insert("thinking".to_string(), serde_json::Value::from(thinking));
+        }
+
+        if delta.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(delta))
+        }
+    }
+
+    fn finish(self, kind: Completion) -> serde_json::Value {
+        let mut result = serde_json::Map::new();
+        result.insert("model".to_string(), serde_json::Value::from(self.model));
+        if let Some(reason) = self.done_reason {
+            result.insert("done_reason".to_string(), serde_json::Value::from(reason));
+        }
+
+        match kind {
+            Completion::Generate => {
+                result.insert("response".to_string(), serde_json::Value::from(self.text));
+                if !self.thinking.is_empty() {
+                    result.insert("thinking".to_string(), serde_json::Value::from(self.thinking));
+                }
+                if let Some(context) = self.context {
+                    result.insert("context".to_string(), context);
+                }
+            }
+            Completion::Chat => {
+                let mut message = serde_json::Map::new();
+                message.insert("role".to_string(), serde_json::Value::from(self.role));
+                message.insert("content".to_string(), serde_json::Value::from(self.text));
+                if !self.thinking.is_empty() {
+                    message.insert("thinking".to_string(), serde_json::Value::from(self.thinking));
+                }
+                if !self.tool_calls.is_empty() {
+                    message.insert("tool_calls".to_string(), serde_json::Value::Array(self.tool_calls));
+                }
+
+                for (key, value) in &message {
+                    result.insert(key.clone(), value.clone());
+                }
+                result.insert("message".to_string(), serde_json::Value::Object(message));
+            }
+        }
+
+        serde_json::Value::Object(result)
+    }
+}
+
+async fn run_completion(
+    client: &Client,
+    url: &str,
+    body: &serde_json::Value,
+    kind: Completion,
+    stream_ref: Option<i32>,
+    queue: &Mutex<Vec<CallbackResult>>,
+) -> Result<serde_json::Value, String> {
+    let mut state = CompletionState::default();
+
+    let Some(stream_ref) = stream_ref else {
+        let response: serde_json::Value = post_json(client, url, body).await?;
+        state.absorb(kind, &response);
+        return Ok(state.finish(kind));
+    };
+
+    let mut response = client.post(url).json(body).send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+
+    if !status.is_success() {
+        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+        return Err(match serde_json::from_slice::<ErrorResponse>(&bytes) {
+            Ok(response) => response.error,
+            Err(_) => format!("HTTP {}", status),
+        });
+    }
+
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut finished = false;
+
+    while !finished {
+        match response.chunk().await.map_err(|e| e.to_string())? {
+            Some(bytes) => buffer.extend_from_slice(&bytes),
+            None => {
+                finished = true;
+                buffer.push(b'\n');
+            }
+        }
+
+        while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=position).collect();
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+
+            let chunk: serde_json::Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+            if let Some(error) = chunk.get("error").and_then(|error| error.as_str()) {
+                return Err(error.to_string());
+            }
+
+            if let Some(delta) = state.absorb(kind, &chunk) {
+                queue.lock().unwrap().push(CallbackResult {
+                    callback_ref: stream_ref,
+                    data: CallbackData::Chunk(delta),
+                });
+            }
+        }
+    }
+
+    Ok(state.finish(kind))
+}
+
+fn spawn_completion(kind: Completion, endpoint: &str, body: serde_json::Value, callback_ref: i32, stream_ref: Option<i32>) {
+    let client = get_client().clone();
+    let url = format!("{}/api/{}", get_config().base_url, endpoint);
+    let queue = get_callback_queue();
+
+    get_runtime().spawn(async move {
+        let data = match run_completion(&client, &url, &body, kind, stream_ref, &queue).await {
+            Ok(result) => CallbackData::Json(result),
+            Err(e) => CallbackData::Error { message: format!("Error: {}", e) },
+        };
+
+        let mut queue = queue.lock().unwrap();
+        queue.push(CallbackResult { callback_ref, data });
+        if let Some(stream_ref) = stream_ref {
+            queue.push(CallbackResult { callback_ref: stream_ref, data: CallbackData::Release });
+        }
+    });
+}
+
 fn update_running_status_async() {
     let client = get_client().clone();
     let config = get_config();
@@ -294,58 +636,36 @@ fn ollama_generate(lua: gmod::lua::State) -> i32 {
             lua.error("Callback function is required");
         }
 
+        let request_options = read_request_options(lua, 5);
+
         lua.push_value(4);
         let callback_ref = lua.reference();
 
-        let request = GenerateRequest {
-            model: model.clone(),
-            prompt: prompt.clone(),
-            stream: Some(false),
-            system,
-            template: None,
-            context: None,
-            options: None,
-        };
+        let mut body = completion_body(model, request_options.fields, request_options.options, request_options.stream_ref);
+        body.insert("prompt".to_string(), serde_json::Value::from(prompt));
+        if let Some(system) = system {
+            body.insert("system".to_string(), serde_json::Value::from(system));
+        }
 
-        let client = get_client().clone();
-        let config = get_config();
-        let url = format!("{}/api/generate", config.base_url);
-        let runtime = get_runtime();
-        let queue = get_callback_queue();
-
-        // Async execution with callback
-        runtime.spawn(async move {
-            let result = async {
-                client.post(&url)
-                    .json(&request)
-                    .send()
-                    .await?
-                    .json::<GenerateResponse>()
-                    .await
-            }.await;
-
-            // Queue the callback result
-            let callback_result = match result {
-                Ok(response) => CallbackResult {
-                    callback_ref,
-                    data: CallbackData::Generate {
-                        response: response.response,
-                        model: response.model,
-                    },
-                },
-                Err(e) => CallbackResult {
-                    callback_ref,
-                    data: CallbackData::Error {
-                        message: format!("Error: {}", e),
-                    },
-                },
-            };
-
-            queue.lock().unwrap().push(callback_result);
-        });
+        spawn_completion(Completion::Generate, "generate", serde_json::Value::Object(body), callback_ref, request_options.stream_ref);
 
         0
     }
+}
+
+fn completion_body(
+    model: String,
+    fields: serde_json::Map<String, serde_json::Value>,
+    options: serde_json::Map<String, serde_json::Value>,
+    stream_ref: Option<i32>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = fields;
+    body.insert("model".to_string(), serde_json::Value::from(model));
+    body.insert("stream".to_string(), serde_json::Value::Bool(stream_ref.is_some()));
+    if !options.is_empty() {
+        body.insert("options".to_string(), serde_json::Value::Object(options));
+    }
+    body
 }
 
 #[lua_function]
@@ -358,80 +678,26 @@ fn ollama_chat(lua: gmod::lua::State) -> i32 {
             lua.error("Second argument must be a table of messages");
         }
 
-        let mut messages = Vec::new();
-        let len = lua.len(2);
-        for i in 1..=len {
-            lua.raw_geti(2, i as i32); // Get the table entry at index i
-
-            if lua.is_table(-1) {
-                lua.get_field(-1, lua_string!("role"));
-                lua.get_field(-2, lua_string!("content"));
-
-                if let (Some(role), Some(content)) = (lua.get_string(-2), lua.get_string(-1)) {
-                    messages.push(ChatMessage {
-                        role: role.to_string(),
-                        content: content.to_string(),
-                    });
-                }
-
-                lua.pop_n(2); // Pop role and content
-            }
-
-            lua.pop(); // Pop table entry
-        }
+        let messages = match lua_table_to_json(lua, 2, 0, Some("messages")) {
+            Ok(messages @ serde_json::Value::Array(_)) => messages,
+            Ok(_) => lua.error("Messages must be an array of tables"),
+            Err(err) => lua.error(format!("Invalid messages: {}", err)),
+        };
 
         // Callback function is required
         if lua.get_top() < 3 || !lua.is_function(3) {
             lua.error("Callback function is required");
         }
 
+        let request_options = read_request_options(lua, 4);
+
         lua.push_value(3);
         let callback_ref = lua.reference();
 
-        let request = ChatRequest {
-            model: model.clone(),
-            messages,
-            stream: Some(false),
-            options: None,
-        };
+        let mut body = completion_body(model, request_options.fields, request_options.options, request_options.stream_ref);
+        body.insert("messages".to_string(), messages);
 
-        let client = get_client().clone();
-        let config = get_config();
-        let url = format!("{}/api/chat", config.base_url);
-        let runtime = get_runtime();
-        let queue = get_callback_queue();
-
-        // Async execution with callback
-        runtime.spawn(async move {
-            let result = async {
-                client.post(&url)
-                    .json(&request)
-                    .send()
-                    .await?
-                    .json::<ChatResponse>()
-                    .await
-            }.await;
-
-            // Queue the callback result
-            let callback_result = match result {
-                Ok(response) => CallbackResult {
-                    callback_ref,
-                    data: CallbackData::Chat {
-                        content: response.message.content,
-                        role: response.message.role,
-                        model: response.model,
-                    },
-                },
-                Err(e) => CallbackResult {
-                    callback_ref,
-                    data: CallbackData::Error {
-                        message: format!("Error: {}", e),
-                    },
-                },
-            };
-
-            queue.lock().unwrap().push(callback_result);
-        });
+        spawn_completion(Completion::Chat, "chat", serde_json::Value::Object(body), callback_ref, request_options.stream_ref);
 
         0
     }
@@ -795,32 +1061,30 @@ fn process_callbacks(lua: gmod::lua::State) -> i32 {
         let mut callbacks = queue.lock().unwrap();
 
         for callback_result in callbacks.drain(..) {
+            let releases_ref = callback_result.releases_ref();
+            let callback_ref = callback_result.callback_ref;
+
+            if let CallbackData::Release = callback_result.data {
+                lua.dereference(callback_ref);
+                continue;
+            }
+
             // Push error handler function that calls ErrorNoHaltWithStack
             lua.get_global(lua_string!("ErrorNoHaltWithStack"));
             let error_handler_index = lua.get_top();
 
-            lua.from_reference(callback_result.callback_ref);
+            lua.from_reference(callback_ref);
 
             match callback_result.data {
-                CallbackData::Generate { response, model } => {
+                CallbackData::Release => {},
+                CallbackData::Json(value) => {
                     lua.push_nil(); // No error
-                    lua.new_table();
-                    lua.push_string(&response);
-                    lua.set_field(-2, lua_string!("response"));
-                    lua.push_string(&model);
-                    lua.set_field(-2, lua_string!("model"));
+                    json_to_lua(lua, &value);
                     let _ = lua.pcall(2, 0, error_handler_index);
                 },
-                CallbackData::Chat { content, role, model } => {
-                    lua.push_nil(); // No error
-                    lua.new_table();
-                    lua.push_string(&content);
-                    lua.set_field(-2, lua_string!("content"));
-                    lua.push_string(&role);
-                    lua.set_field(-2, lua_string!("role"));
-                    lua.push_string(&model);
-                    lua.set_field(-2, lua_string!("model"));
-                    let _ = lua.pcall(2, 0, error_handler_index);
+                CallbackData::Chunk(value) => {
+                    json_to_lua(lua, &value);
+                    let _ = lua.pcall(1, 0, error_handler_index);
                 },
                 CallbackData::ListModels { models } => {
                     lua.push_nil(); // No error
@@ -928,7 +1192,9 @@ fn process_callbacks(lua: gmod::lua::State) -> i32 {
             // Clean up error handler from stack
             lua.pop();
 
-            lua.dereference(callback_result.callback_ref);
+            if releases_ref {
+                lua.dereference(callback_ref);
+            }
         }
 
         0
@@ -961,7 +1227,9 @@ fn finish_callback_processor(lua: gmod::lua::State) {
         if let Some(queue) = (*ptr).as_ref() {
             if let Ok(mut callbacks) = queue.lock() {
                 for callback_result in callbacks.drain(..) {
-                    lua.dereference(callback_result.callback_ref);
+                    if callback_result.releases_ref() {
+                        lua.dereference(callback_result.callback_ref);
+                    }
                 }
             }
         }

@@ -60,7 +60,7 @@ end
 
 ### Text Generation
 
-#### `Ollama.Generate(model, prompt, system, callback)`
+#### `Ollama.Generate(model, prompt, system, callback, options)`
 Generate text using the specified model. Model names without tags automatically get ":latest" appended.
 
 **Parameters:**
@@ -68,12 +68,16 @@ Generate text using the specified model. Model names without tags automatically 
 - `prompt` (string): The text prompt
 - `system` (string, optional): System prompt to guide behavior (can be nil)
 - `callback` (function): Callback function `function(err, data)`
+- `options` (table, optional): See [Request options](#request-options)
 
 **Callback data structure:**
 ```lua
 {
     response = "Generated text response",
-    model = "llama2:latest"
+    thinking = "Reasoning text", -- only when the model thought
+    model = "llama2:latest",
+    done_reason = "stop", -- "length" when num_predict cut it short
+    context = { ... } -- pass back as options.context to continue
 }
 ```
 
@@ -99,13 +103,14 @@ end)
 
 ### Chat Conversations
 
-#### `Ollama.Chat(model, messages, callback)`
+#### `Ollama.Chat(model, messages, callback, options)`
 Conduct a conversation with context.
 
 **Parameters:**
 - `model` (string): Model name
-- `messages` (table): Array of message objects with `role` and `content` fields
+- `messages` (table): Array of messages. Each is sent to Ollama as-is, so `images`, `tool_calls` and `tool_name` work too.
 - `callback` (function): Callback function `function(err, data)`
+- `options` (table, optional): See [Request options](#request-options)
 
 **Message format:**
 ```lua
@@ -121,8 +126,12 @@ Conduct a conversation with context.
 ```lua
 {
     content = "AI response content",
+    thinking = "Reasoning text", -- only when the model thought
+    tool_calls = { ... }, -- only when the model called tools
     role = "assistant",
-    model = "llama2:latest"
+    model = "llama2:latest",
+    done_reason = "stop",
+    message = { role = ..., content = ..., thinking = ..., tool_calls = ... } -- append to your history as-is
 }
 ```
 
@@ -140,6 +149,129 @@ Ollama.Chat("llama2", conversation, function(err, data)
     end
 end)
 ```
+
+### Request options
+
+`Generate` and `Chat` take an optional `options` table as their last argument.
+
+| Key | Applies to | Description |
+| --- | --- | --- |
+| `think` | both | `false` disables thinking on models that think by default (qwen3, deepseek-r1, ...), which makes them much faster. `true` returns the reasoning in `data.thinking`. Also takes a level: `"low"`, `"medium"`, `"high"`, `"max"` (gpt-oss ignores `false`, use a level). |
+| `format` | both | `"json"`, or a JSON schema table the response must match. |
+| `tools` | Chat | Array of tool definitions. See [Tool calling](#tool-calling). |
+| `images` | Generate | Array of base64-encoded images for vision models. On Chat, put `images` in a message instead. |
+| `stream` | both | `function(chunk)` called with each piece of the response as it arrives: `chunk.response` (Generate) or `chunk.content` (Chat), plus `chunk.thinking` and `chunk.tool_calls`. The callback still receives the full result at the end. |
+| `keep_alive` | both | How long the model stays loaded afterwards: `"10m"`, seconds as a number, `0` to unload, `-1` to keep forever. |
+| `suffix`, `raw`, `template`, `context` | Generate | Passed to Ollama as-is. See the [API docs](https://github.com/ollama/ollama/blob/main/docs/api.md#generate-a-completion). |
+
+Any other key is passed to Ollama as a [model parameter](https://docs.ollama.com/modelfile#valid-parameters-and-values): `temperature`, `top_p`, `num_ctx`, `num_predict`, `seed`, `stop`, ...
+
+Errors from Ollama (unknown model, a model without thinking or vision support, ...) arrive as `err` in the callback.
+
+```lua
+Ollama.Generate("qwen3", "What is 17*3?", nil, function(err, data)
+    if err then return print("Error: " .. err) end
+    print(data.response)
+end, { think = false, temperature = 0.2 })
+
+Ollama.Chat("qwen3", conversation, function(err, data)
+    if err then return print("Error: " .. err) end
+    print(data.content)
+end, { think = false, num_ctx = 8192, stop = { "\n\n" } })
+```
+
+#### Structured output
+```lua
+local schema = {
+    type = "object",
+    properties = {
+        name = { type = "string" },
+        age = { type = "integer" },
+    },
+    required = { "name", "age" },
+}
+
+Ollama.Generate("qwen3", "Invent a character.", nil, function(err, data)
+    if err then return print("Error: " .. err) end
+    local character = util.JSONToTable(data.response)
+    print(character.name, character.age)
+end, { think = false, format = schema })
+```
+
+#### Images
+Images are base64 strings. Read the file in binary and encode it without line breaks:
+
+```lua
+local image = util.Base64Encode(file.Read("screenshot.png", "DATA"), true)
+
+Ollama.Chat("gemma3", {
+    { role = "user", content = "What is in this picture?", images = { image } },
+}, function(err, data)
+    if err then return print("Error: " .. err) end
+    print(data.content)
+end)
+```
+
+#### Tool calling
+When the model calls tools, `data.tool_calls` is set. Append `data.message` to the history, add one `tool` message per call, then send the history again.
+
+```lua
+local tools = {
+    {
+        type = "function",
+        ["function"] = {
+            name = "get_player_count",
+            description = "Number of players on the server",
+            parameters = { type = "object", properties = {}, required = {} },
+        },
+    },
+}
+
+local history = { { role = "user", content = "How many players are online?" } }
+
+local function ask()
+    Ollama.Chat("qwen3", history, function(err, data)
+        if err then return print("Error: " .. err) end
+
+        table.insert(history, data.message)
+
+        if not data.tool_calls then
+            return print(data.content)
+        end
+
+        for _, call in ipairs(data.tool_calls) do
+            if call["function"].name == "get_player_count" then
+                table.insert(history, { role = "tool", tool_name = "get_player_count", content = tostring(player.GetCount()) })
+            end
+        end
+
+        ask()
+    end, { think = false, tools = tools })
+end
+
+ask()
+```
+
+Empty tables are sent as `{}`, except under `required`, `images`, `stop`, `enum`, `tools`, `tool_calls`, `messages` and `context`, which are sent as `[]`.
+
+#### Streaming
+```lua
+local text = ""
+
+Ollama.Chat("qwen3", conversation, function(err, data)
+    if err then return print("Error: " .. err) end
+    print("Done: " .. data.content)
+end, {
+    think = false,
+    stream = function(chunk)
+        if chunk.content then
+            text = text .. chunk.content
+        end
+    end,
+})
+```
+
+`SetConfig`'s timeout covers the whole request, streamed or not, so raise it for long generations.
 
 ### Model Management
 
