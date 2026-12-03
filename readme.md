@@ -50,12 +50,50 @@ Ollama.SetConfig("http://localhost:11434", 30)
 Check if Ollama server is accessible. Returns cached result (updated every 2 seconds).
 - Returns: `boolean` - true if accessible
 
+The first call checks synchronously and blocks for up to 2 seconds if the server is unreachable.
+
 ```lua
 if Ollama.IsRunning() then
     print("Ollama is running!")
 else
     print("Ollama is not running or not accessible")
 end
+```
+
+#### `Ollama.VERSION` and `Ollama.COMMIT`
+The module's version (`"0.2.0"`) and the commit it was built from (`"dev"` for local builds). Missing before 0.2.0.
+
+```lua
+if not Ollama.VERSION then
+    print("gm_ollama is older than 0.2.0, please update it")
+end
+```
+
+To require a minimum version:
+
+```lua
+local REQUIRED = { 0, 2, 0 }
+
+local function is_outdated(version)
+    local current = { tostring(version or ""):match("^(%d+)%.(%d+)%.(%d+)") }
+    if #current ~= 3 then return true end
+
+    for i = 1, 3 do
+        local part = tonumber(current[i])
+        if part ~= REQUIRED[i] then return part < REQUIRED[i] end
+    end
+
+    return false
+end
+
+require("ollama")
+
+if is_outdated(Ollama.VERSION) then
+    print("gm_ollama " .. (Ollama.VERSION or "< 0.2.0") .. " is too old, 0.2.0 or newer is required")
+    return
+end
+
+print("Using gm_ollama " .. Ollama.VERSION .. " (" .. Ollama.COMMIT .. ")")
 ```
 
 ### Text Generation

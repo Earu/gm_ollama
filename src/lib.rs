@@ -21,6 +21,7 @@ struct RunningCache {
 
 static mut RUNNING_CACHE: Option<Arc<Mutex<RunningCache>>> = None;
 const CACHE_DURATION: Duration = Duration::from_secs(2);
+const IS_RUNNING_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Callback queue for async operations
 #[derive(Debug)]
@@ -402,7 +403,7 @@ fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
 }
 
 impl CompletionState {
-    fn absorb(&mut self, kind: Completion, chunk: &serde_json::Value) -> Option<serde_json::Value> {
+    fn add_chunk(&mut self, kind: Completion, chunk: &serde_json::Value) -> Option<serde_json::Value> {
         if let Some(model) = chunk.get("model").and_then(|model| model.as_str()) {
             self.model = model.to_string();
         }
@@ -504,7 +505,7 @@ async fn run_completion(
 
     let Some(stream_ref) = stream_ref else {
         let response: serde_json::Value = post_json(client, url, body).await?;
-        state.absorb(kind, &response);
+        state.add_chunk(kind, &response);
         return Ok(state.finish(kind));
     };
 
@@ -543,7 +544,7 @@ async fn run_completion(
                 return Err(error.to_string());
             }
 
-            if let Some(delta) = state.absorb(kind, &chunk) {
+            if let Some(delta) = state.add_chunk(kind, &chunk) {
                 queue.lock().unwrap().push(CallbackResult {
                     callback_ref: stream_ref,
                     data: CallbackData::Chunk(delta),
@@ -582,7 +583,7 @@ fn update_running_status_async() {
     let cache = get_running_cache();
 
     runtime.spawn(async move {
-        let is_running = match client.get(&url).send().await {
+        let is_running = match client.get(&url).timeout(IS_RUNNING_TIMEOUT).send().await {
             Ok(response) => response.status().is_success(),
             Err(_) => false,
         };
@@ -1027,7 +1028,7 @@ fn ollama_is_running(lua: gmod::lua::State) -> i32 {
             let runtime = get_runtime();
 
             let actual_status = runtime.block_on(async {
-                match client.get(&url).send().await {
+                match client.get(&url).timeout(IS_RUNNING_TIMEOUT).send().await {
                     Ok(response) => response.status().is_success(),
                     Err(_) => false,
                 }
@@ -1272,6 +1273,12 @@ fn gmod13_open(lua: gmod::lua::State) -> i32 {
 
         lua.push_function(ollama_get_running_models);
         lua.set_field(-2, lua_string!("GetRunningModels"));
+
+        lua.push_string(env!("CARGO_PKG_VERSION"));
+        lua.set_field(-2, lua_string!("VERSION"));
+
+        lua.push_string(option_env!("GITHUB_SHA").unwrap_or("dev"));
+        lua.set_field(-2, lua_string!("COMMIT"));
 
         // Set the global Ollama table
         lua.set_global(lua_string!("Ollama"));
