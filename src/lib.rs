@@ -943,7 +943,7 @@ fn initialize_callback_processor(lua: gmod::lua::State) {
                 lua.push_string("__OllamaCallbacks");
                 lua.push_function(process_callbacks);
             lua.call(3, 0);
-        lua.pop_n(2);
+        lua.pop();
     }
 }
 
@@ -954,7 +954,7 @@ fn finish_callback_processor(lua: gmod::lua::State) {
                 lua.push_string("Think");
                 lua.push_string("__OllamaCallbacks");
             lua.call(2, 0);
-        lua.pop_n(2);
+        lua.pop();
 
         // Clear callback queue and dereference all Lua callbacks
         let ptr = std::ptr::addr_of_mut!(CALLBACK_QUEUE);
